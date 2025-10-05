@@ -25,8 +25,9 @@ function formatDate(dateString) {
   return result.trim();
 }
 
+
 function eventBubbleFlex(event) {
-  // Sanitize and validate all fields
+  // Sanitize and validate all fields strictly
   const title = cleanText(event?.title, 60);
   const description = cleanText(event?.description, 200);
   const dateRange = cleanText(`${formatDate(event?.start_date)} - ${formatDate(event?.end_date)}`, 60);
@@ -57,7 +58,7 @@ function eventBubbleFlex(event) {
           action: {
             type: 'message',
             label: 'ดูรายละเอียด',
-            text: `ขอรายละเอียดกิจกรรม: ${title}`
+            text: `ขอรายละเอียดกิจกรรม ${title}`
           }
         }
       ],
@@ -65,6 +66,7 @@ function eventBubbleFlex(event) {
     }
   };
 }
+
 
 function eventCarouselFlex(events) {
   if (!Array.isArray(events) || events.length === 0) {
@@ -87,29 +89,6 @@ function eventCarouselFlex(events) {
     contents: {
       type: 'carousel',
       contents: bubbles
-    }
-  };
-}
-// Helper function to split text into chunks for LINE API limits
-function splitTextIntoChunks(text, chunkSize = 1000) {
-  if (!text) return [];
-  const chunks = [];
-  let i = 0;
-  while (i < text.length) {
-    chunks.push(text.slice(i, i + chunkSize));
-    i += chunkSize;
-  }
-  return chunks;
-}
-
-
-function eventCarouselFlex(events) {
-  return {
-    type: 'flex',
-    altText: 'กิจกรรม/โปรโมชั่นที่กำลังดำเนินอยู่',
-    contents: {
-      type: 'carousel',
-      contents: events.map(event => eventBubbleFlex(event))
     }
   };
 }
@@ -516,6 +495,8 @@ async function saveReview(lineUserId, reviewText, placeId = null, rating = null)
   }
 }
 function generateDetailedEventMessage(event) {
+  // Truncate description to 200 chars for safety
+  const safeDescription = cleanText(event.description, 200);
   return [
     {
       type: 'flex',
@@ -528,7 +509,7 @@ function generateDetailedEventMessage(event) {
           contents: [
             { type: 'text', text: event.title, weight: 'bold', size: 'lg', wrap: true, color: '#1DB446' },
             { type: 'text', text: `${formatDate(event.start_date)} - ${formatDate(event.end_date)}`, size: 'xs', color: '#888888', margin: 'md' },
-            { type: 'text', text: event.description || '-', size: 'sm', color: '#555555', wrap: true, margin: 'md' }
+            { type: 'text', text: safeDescription || '-', size: 'sm', color: '#555555', wrap: true, margin: 'md' }
           ]
         },
         footer: {
@@ -665,7 +646,24 @@ async function handleEvent(event) {
       
       if (event) {
         const detailedMessages = generateDetailedEventMessage(event);
-        return client.replyMessage(event.replyToken, detailedMessages);
+        // 🔹 ให้ Gemini อธิบายหรือแนะนำเพิ่มเติมเกี่ยวกับกิจกรรม
+        const geminiResponse = await askGemini(`กิจกรรมนี้คือ "${event.title}" ซึ่งมีรายละเอียดว่า "${event.description}". ช่วยอธิบายเพิ่มเติม หรือแนะนำว่าทำไมกิจกรรมนี้น่าสนใจในเชิงการท่องเที่ยวให้หน่อย`);
+        // Try to send both Flexes, but if too large, fallback to text
+        const geminiFlex = geminiFlexMessage(event.title, geminiResponse);
+        // Estimate payload size (very rough, but helps)
+        const payload = JSON.stringify([ ...detailedMessages, geminiFlex ]);
+        if (payload.length < 9000) {
+          return client.replyMessage(event.replyToken, [
+            ...detailedMessages,
+            geminiFlex
+          ]);
+        } else {
+          // Fallback: send Gemini as plain text
+          return client.replyMessage(event.replyToken, [
+            ...detailedMessages,
+            { type: 'text', text: cleanTextStrict(geminiResponse, 1000) }
+          ]);
+        }
       } else {
         return client.replyMessage(event.replyToken, {
           type: 'text',
@@ -746,18 +744,24 @@ async function registerUser(lineUserId) {
   }
 }
 
+
 // --- Gemini Flex Wrapper ---
-function cleanText(text) {
-  // ตัด markdown พวก ** หรือ * ออก
-  return text.replace(/\*\*/g, '').replace(/\*/g, '').trim();
+function cleanTextStrict(text, limit = 2000) {
+  if (typeof text !== 'string') text = '';
+  // Remove markdown, emojis, control chars, excessive whitespace
+  text = text.replace(/\*\*/g, '').replace(/\*/g, '');
+  text = text.replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F900}-\u{1F9FF}\u{1FA70}-\u{1FAFF}\u{200D}\u{FE0F}\u{1F1E6}-\u{1F1FF}\u{E000}-\u{F8FF}\u{FFF0}-\u{FFFF}\u{0000}-\u{001F}\u{007F}-\u{009F}]/gu, '');
+  text = text.replace(/\s+/g, ' ').trim();
+  if (!text) text = '-';
+  if (limit && text.length > limit) text = text.slice(0, limit - 3) + '...';
+  return text;
 }
 
 function geminiFlexMessage(userText, geminiReply) {
-  const safeReply = cleanText(geminiReply);
-
-  // กำหนดความยาวสูงสุดใหม่ที่ต้องการ (เช่น 2500)
-  const MAX_REPLY_LENGTH = 2000; 
-
+  const MAX_REPLY_LENGTH = 1000; // stricter limit
+  const MAX_QUESTION_LENGTH = 60;
+  const safeReply = cleanTextStrict(geminiReply, MAX_REPLY_LENGTH);
+  const safeQuestion = cleanTextStrict(userText, MAX_QUESTION_LENGTH);
   return {
     type: 'flex',
     altText: 'Gemini Reply',
@@ -768,12 +772,11 @@ function geminiFlexMessage(userText, geminiReply) {
         layout: 'vertical',
         contents: [
           { type: 'text', text: '🤖 Gemini Suggestion', weight: 'bold', size: 'md', color: '#1DB446' },
-          { type: 'text', text: `Q: ${userText}`, wrap: true, margin: 'sm', size: 'sm', color: '#555555' },
+          { type: 'text', text: `Q: ${safeQuestion}`, wrap: true, margin: 'sm', size: 'sm', color: '#555555' },
           { type: 'separator', margin: 'md' },
           { 
             type: 'text', 
-            
-            text: safeReply.length > MAX_REPLY_LENGTH ? safeReply.slice(0, MAX_REPLY_LENGTH) + '...' : safeReply, 
+            text: safeReply, 
             wrap: true, 
             margin: 'md', 
             size: 'sm' 
@@ -791,8 +794,8 @@ function geminiFlexMessage(userText, geminiReply) {
             height: 'sm',
             action: {
               type: 'uri',
-              label: '🔍 More Info',
-              uri: 'https://www.google.com/search?q=' + encodeURIComponent(userText)
+              label: '🔍 ค้นหาข้อมูลเพิ่มเติม',
+              uri: `https://www.google.com/search?q=${encodeURIComponent(safeQuestion)}`
             }
           }
         ]
@@ -800,6 +803,7 @@ function geminiFlexMessage(userText, geminiReply) {
     }
   };
 }
+
 
 
 const port = process.env.PORT || 4000;
